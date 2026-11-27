@@ -5,11 +5,16 @@ import sys
 from typing import List, Tuple
 from PIL import Image, ImageFilter, ImageDraw
 from chrome_lens_py.api import LensAPI
+import chrome_lens_py.core.render_vertical as _rv
+import chrome_lens_py.core.text_renderer as _tr
 from chrome_lens_py.core.text_renderer import (
     _Scene, _box_corners, _convex_hull, composite, shape_for_display,
     should_reflow_horizontally, _render_reflow_paragraph, _render_line,
     _paragraph_alignment, _TRANSLATION_STATUS_SUCCESS, _WRITING_DIRECTION_TOP_TO_BOTTOM
 )
+
+_tr.RENDER_MAX_FONT_SIZE = 36
+_rv.RENDER_MAX_FONT_SIZE = 36
 
 def blur_hull_area(canvas: Image.Image, lines: list, padding: float) -> None:
     width, height = canvas.size
