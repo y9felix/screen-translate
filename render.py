@@ -13,8 +13,8 @@ from chrome_lens_py.core.text_renderer import (
     _paragraph_alignment, _TRANSLATION_STATUS_SUCCESS, _WRITING_DIRECTION_TOP_TO_BOTTOM
 )
 
-_tr.RENDER_MAX_FONT_SIZE = 36
-_rv.RENDER_MAX_FONT_SIZE = 36
+_tr.RENDER_MAX_FONT_SIZE = 24
+_rv.RENDER_MAX_FONT_SIZE = 24
 
 def blur_hull_area(canvas: Image.Image, lines: list, padding: float) -> None:
     width, height = canvas.size
