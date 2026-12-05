@@ -96,6 +96,55 @@ spawn_translate(void)
 }
 
 static void
+drain_kbd(int kfd, int tfd)
+{
+	struct input_event ev;
+
+	while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+		if (ev.type != EV_KEY || ev.value != 1)
+			continue;
+		if (ev.code == KEY_ESC) {
+			set_timer(tfd, 0);
+			continue;
+		}
+		if (!is_page_turn_key(ev.code))
+			continue;
+		if ((ev.code == KEY_SPACE || ev.code == KEY_TAB) && overlay_active())
+			continue;
+		set_timer(tfd, 300);
+	}
+}
+
+static void
+run_loop(int kfd, int tfd)
+{
+	struct pollfd pfds[2];
+	uint64_t exp;
+	int ret;
+
+	pfds[0].fd = kfd;
+	pfds[0].events = POLLIN;
+	pfds[1].fd = tfd;
+	pfds[1].events = POLLIN;
+
+	while (running) {
+		ret = poll(pfds, 2, -1);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret < 0)
+			break;
+		if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+			break;
+		if (pfds[1].revents & (POLLERR | POLLNVAL))
+			break;
+		if (pfds[0].revents & POLLIN)
+			drain_kbd(kfd, tfd);
+		if ((pfds[1].revents & POLLIN) && read(tfd, &exp, sizeof(exp)) > 0)
+			spawn_translate();
+	}
+}
+
+static void
 usage(void)
 {
 	fprintf(stderr, "usage: %s\n", argv0);
@@ -106,9 +155,6 @@ int
 main(int argc, char *argv[])
 {
 	struct sigaction sa;
-	struct pollfd pfds[2];
-	struct input_event ev;
-	uint64_t exp;
 	int ch, kfd, tfd;
 
 	argv0 = argv[0];
@@ -137,48 +183,7 @@ main(int argc, char *argv[])
 		err(1, "timerfd_create");
 	}
 
-	pfds[0].fd = kfd;
-	pfds[0].events = POLLIN;
-	pfds[1].fd = tfd;
-	pfds[1].events = POLLIN;
-
-	while (running) {
-		if (poll(pfds, 2, -1) < 0) {
-			if (errno == EINTR)
-				continue;
-			break;
-		}
-
-		if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
-			break;
-		if (pfds[1].revents & (POLLERR | POLLNVAL))
-			break;
-
-		if (pfds[0].revents & POLLIN) {
-			while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-				if (ev.type != EV_KEY || ev.value != 1)
-					continue;
-
-				if (ev.code == KEY_ESC) {
-					set_timer(tfd, 0);
-					continue;
-				}
-
-				if (!is_page_turn_key(ev.code))
-					continue;
-
-				if ((ev.code == KEY_SPACE || ev.code == KEY_TAB) && overlay_active())
-					continue;
-
-				set_timer(tfd, 300);
-			}
-		}
-
-		if (pfds[1].revents & POLLIN) {
-			if (read(tfd, &exp, sizeof(exp)) > 0)
-				spawn_translate();
-		}
-	}
+	run_loop(kfd, tfd);
 
 	close(tfd);
 	close(kfd);

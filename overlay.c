@@ -59,6 +59,7 @@ static cairo_surface_t *trans_surf;
 static char *argv0;
 static int show_trans;
 static int failed;
+static int vk_keymap_set;
 static volatile sig_atomic_t running = 1;
 static volatile sig_atomic_t reload_requested;
 static volatile sig_atomic_t failed_requested;
@@ -184,7 +185,8 @@ load_trans(const char *path)
 static void
 render(void)
 {
-	cairo_surface_t *src, *target;
+	cairo_surface_t *src;
+	cairo_surface_t *target;
 	cairo_text_extents_t ext;
 	cairo_t *cr;
 	const char *msg;
@@ -330,7 +332,6 @@ kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface 
 static void
 kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32_t fd, uint32_t size)
 {
-	static int vk_keymap_set;
 	char *mapstr;
 
 	(void)data;
@@ -532,8 +533,8 @@ reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface
 	}
 }
 
-int
-main(int argc, char *argv[])
+static void
+init_wayland(void)
 {
 	static const struct zwlr_layer_surface_v1_listener layer_listener = {
 		.configure = ls_configure,
@@ -543,12 +544,107 @@ main(int argc, char *argv[])
 		.global = reg_global,
 		.global_remove = reg_global_remove,
 	};
+
+	if (!(display = wl_display_connect(NULL)))
+		errx(1, "wl_display_connect failed");
+	if (!(xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS)))
+		errx(1, "xkb_context_new failed");
+
+	registry = wl_display_get_registry(display);
+	wl_registry_add_listener(registry, &reg_listener, NULL);
+	wl_display_roundtrip(display);
+
+	if (!compositor || !shm || !layer_shell)
+		errx(1, "missing required wayland globals");
+	if (vk_mgr && seat)
+		vk = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vk_mgr, seat);
+	if (!(surface = wl_compositor_create_surface(compositor)))
+		errx(1, "wl_compositor_create_surface failed");
+
+	layer_surface = zwlr_layer_shell_v1_get_layer_surface(layer_shell, surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "screen-translate");
+	if (!layer_surface)
+		errx(1, "zwlr_layer_shell_v1_get_layer_surface failed");
+
+	zwlr_layer_surface_v1_set_anchor(layer_surface, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+	zwlr_layer_surface_v1_set_exclusive_zone(layer_surface, -1);
+	zwlr_layer_surface_v1_set_keyboard_interactivity(layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+	zwlr_layer_surface_v1_add_listener(layer_surface, &layer_listener, NULL);
+	wl_surface_commit(surface);
+}
+
+static int
+dispatch_wayland(struct pollfd *pfd)
+{
+	int ret;
+
+	while (wl_display_prepare_read(display) < 0) {
+		if (wl_display_dispatch_pending(display) < 0)
+			return -1;
+	}
+	if (wl_display_flush(display) < 0 && errno != EAGAIN) {
+		wl_display_cancel_read(display);
+		return -1;
+	}
+	pfd->revents = 0;
+	ret = poll(pfd, 1, 100);
+	if (ret > 0) {
+		if (wl_display_read_events(display) < 0 || wl_display_dispatch_pending(display) < 0)
+			return -1;
+		return 0;
+	}
+	wl_display_cancel_read(display);
+	if (ret < 0 && errno != EINTR)
+		return -1;
+	return 0;
+}
+
+static void
+update_timers(const struct timespec *start_ts, struct timespec *fail_ts)
+{
+	struct timespec now_ts;
+	double el;
+	double fel;
+
+	clock_gettime(CLOCK_MONOTONIC, &now_ts);
+	if (!trans_surf && !failed) {
+		el = (now_ts.tv_sec - start_ts->tv_sec) + (now_ts.tv_nsec - start_ts->tv_nsec) / 1e9;
+		if (failed_requested || el >= 5.0) {
+			failed = 1;
+			*fail_ts = now_ts;
+			render();
+		}
+	}
+	if (failed) {
+		fel = (now_ts.tv_sec - fail_ts->tv_sec) + (now_ts.tv_nsec - fail_ts->tv_nsec) / 1e9;
+		if (fel >= 1.2) {
+			unmap_surface();
+			running = 0;
+		}
+	}
+}
+
+static void
+setup_signals(void)
+{
 	struct sigaction sa;
-	struct timespec start_ts, now_ts, fail_ts;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = sig_handler;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGUSR1, &sa, NULL);
+	sigaction(SIGUSR2, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
+}
+
+int
+main(int argc, char *argv[])
+{
+	struct timespec start_ts, fail_ts;
 	struct pollfd pfd;
-	const char *orig_path, *trans_path;
-	double el, fel;
-	int ch, ret;
+	const char *orig_path;
+	const char *trans_path;
+	int ch;
 
 	argv0 = argv[0];
 	while ((ch = getopt(argc, argv, "hv")) >= 0) {
@@ -567,106 +663,27 @@ main(int argc, char *argv[])
 
 	orig_path = argv[0];
 	trans_path = (argc > 1) ? argv[1] : NULL;
-
 	if (!(orig_surf = load_png(orig_path)))
 		errx(1, "failed to load %s", orig_path);
 	if (trans_path)
 		load_trans(trans_path);
 
-	if (!(display = wl_display_connect(NULL)))
-		errx(1, "wl_display_connect failed");
-
-	if (!(xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS)))
-		errx(1, "xkb_context_new failed");
-
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = sig_handler;
-	sigemptyset(&sa.sa_mask);
-	sigaction(SIGUSR1, &sa, NULL);
-	sigaction(SIGUSR2, &sa, NULL);
-	sigaction(SIGTERM, &sa, NULL);
-	sigaction(SIGINT, &sa, NULL);
-
-	registry = wl_display_get_registry(display);
-	wl_registry_add_listener(registry, &reg_listener, NULL);
-	wl_display_roundtrip(display);
-
-	if (!compositor || !shm || !layer_shell)
-		errx(1, "missing required wayland globals");
-
-	if (vk_mgr && seat)
-		vk = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vk_mgr, seat);
-
-	if (!(surface = wl_compositor_create_surface(compositor)))
-		errx(1, "wl_compositor_create_surface failed");
-
-	layer_surface = zwlr_layer_shell_v1_get_layer_surface(layer_shell, surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "screen-translate");
-	if (!layer_surface)
-		errx(1, "zwlr_layer_shell_v1_get_layer_surface failed");
-
-	zwlr_layer_surface_v1_set_anchor(layer_surface, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-	zwlr_layer_surface_v1_set_exclusive_zone(layer_surface, -1);
-	zwlr_layer_surface_v1_set_keyboard_interactivity(layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
-	zwlr_layer_surface_v1_add_listener(layer_surface, &layer_listener, NULL);
-
-	wl_surface_commit(surface);
-
+	setup_signals();
+	init_wayland();
 	clock_gettime(CLOCK_MONOTONIC, &start_ts);
 	memset(&fail_ts, 0, sizeof(fail_ts));
-
 	pfd.fd = wl_display_get_fd(display);
 	pfd.events = POLLIN;
 
 	while (running) {
-		while (wl_display_prepare_read(display) < 0) {
-			if (wl_display_dispatch_pending(display) < 0) {
-				running = 0;
-				break;
-			}
-		}
-		if (!running)
+		if (dispatch_wayland(&pfd) < 0)
 			break;
-
-		if (wl_display_flush(display) < 0 && errno != EAGAIN) {
-			wl_display_cancel_read(display);
-			break;
-		}
-
-		pfd.revents = 0;
-		ret = poll(&pfd, 1, 100);
-		if (ret > 0) {
-			if (wl_display_read_events(display) < 0 || wl_display_dispatch_pending(display) < 0)
-				break;
-		} else {
-			wl_display_cancel_read(display);
-			if (ret < 0 && errno != EINTR)
-				break;
-		}
-
 		if (reload_requested) {
 			reload_requested = 0;
 			load_trans(trans_path);
 			render();
 		}
-
-		clock_gettime(CLOCK_MONOTONIC, &now_ts);
-
-		if (!trans_surf && !failed) {
-			el = (now_ts.tv_sec - start_ts.tv_sec) + (now_ts.tv_nsec - start_ts.tv_nsec) / 1e9;
-			if (failed_requested || el >= 5.0) {
-				failed = 1;
-				fail_ts = now_ts;
-				render();
-			}
-		}
-
-		if (failed) {
-			fel = (now_ts.tv_sec - fail_ts.tv_sec) + (now_ts.tv_nsec - fail_ts.tv_nsec) / 1e9;
-			if (fel >= 1.2) {
-				unmap_surface();
-				running = 0;
-			}
-		}
+		update_timers(&start_ts, &fail_ts);
 	}
 
 	cleanup();
