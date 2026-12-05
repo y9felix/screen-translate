@@ -16,7 +16,6 @@
 #define KBDDEV "/dev/input/by-path/platform-i8042-serio-0-event-kbd"
 #define PIDFMT "/run/user/%u/screen-translate-overlay.pid"
 
-static char *argv0;
 static volatile sig_atomic_t running = 1;
 
 static int
@@ -44,13 +43,13 @@ overlay_active(void)
 {
 	char path[64];
 	FILE *fp;
-	pid_t pid;
+	long pid;
 	int active = 0;
 
 	snprintf(path, sizeof(path), PIDFMT, (unsigned int)getuid());
 	if (!(fp = fopen(path, "r")))
 		return 0;
-	if (fscanf(fp, "%d", &pid) == 1 && pid > 0 && kill(pid, 0) >= 0)
+	if (fscanf(fp, "%ld", &pid) == 1 && pid > 0 && (long)(pid_t)pid == pid && kill((pid_t)pid, 0) >= 0)
 		active = 1;
 	fclose(fp);
 	return active;
@@ -96,7 +95,7 @@ spawn_translate(void)
 }
 
 static void
-drain_kbd(int kfd, int tfd)
+handle_key_events(int kfd, int tfd)
 {
 	struct input_event ev;
 
@@ -116,9 +115,17 @@ drain_kbd(int kfd, int tfd)
 }
 
 static void
-run_loop(int kfd, int tfd)
+usage(void)
+{
+	fprintf(stderr, "usage: %s [-h]\n", program_invocation_short_name);
+	exit(1);
+}
+
+static void
+watch_loop(int kfd, int tfd)
 {
 	struct pollfd pfds[2];
+	sigset_t mask, orig, unblock;
 	uint64_t exp;
 	int ret;
 
@@ -127,28 +134,31 @@ run_loop(int kfd, int tfd)
 	pfds[1].fd = tfd;
 	pfds[1].events = POLLIN;
 
+	sigemptyset(&mask);
+	sigaddset(&mask, SIGTERM);
+	sigaddset(&mask, SIGINT);
+	sigprocmask(SIG_BLOCK, &mask, &orig);
+	unblock = orig;
+	sigdelset(&unblock, SIGTERM);
+	sigdelset(&unblock, SIGINT);
+
 	while (running) {
-		ret = poll(pfds, 2, -1);
-		if (ret < 0 && errno == EINTR)
-			continue;
-		if (ret < 0)
+		ret = ppoll(pfds, 2, NULL, &unblock);
+		if (ret < 0 && errno != EINTR)
 			break;
+		if (ret <= 0)
+			continue;
 		if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
 			break;
 		if (pfds[1].revents & (POLLERR | POLLNVAL))
 			break;
 		if (pfds[0].revents & POLLIN)
-			drain_kbd(kfd, tfd);
+			handle_key_events(kfd, tfd);
 		if ((pfds[1].revents & POLLIN) && read(tfd, &exp, sizeof(exp)) > 0)
 			spawn_translate();
 	}
-}
 
-static void
-usage(void)
-{
-	fprintf(stderr, "usage: %s\n", argv0);
-	exit(1);
+	sigprocmask(SIG_SETMASK, &orig, NULL);
 }
 
 int
@@ -157,9 +167,11 @@ main(int argc, char *argv[])
 	struct sigaction sa;
 	int ch, kfd, tfd;
 
-	argv0 = argv[0];
 	while ((ch = getopt(argc, argv, "h")) >= 0) {
 		switch (ch) {
+		case 'h':
+			usage();
+			break;
 		default:
 			usage();
 		}
@@ -177,14 +189,12 @@ main(int argc, char *argv[])
 
 	if ((kfd = open(KBDDEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) < 0)
 		err(1, "%s", KBDDEV);
-
 	if ((tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)) < 0) {
 		close(kfd);
 		err(1, "timerfd_create");
 	}
 
-	run_loop(kfd, tfd);
-
+	watch_loop(kfd, tfd);
 	close(tfd);
 	close(kfd);
 	return 0;
